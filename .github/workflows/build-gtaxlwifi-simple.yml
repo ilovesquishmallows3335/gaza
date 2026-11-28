@@ -1,0 +1,97 @@
+name: Build postmarketOS gtaxlwifi (Simple)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Kernel branch to build'
+        required: true
+        default: 'gtaxlwifi/7.3'
+        type: choice
+        options:
+          - gtaxlwifi/7.3
+          - gtaxlwifi/7.2
+          - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pmbootstrap aarch64-linux-gnu-gcc dtc android-tools-mkbootimg qemu-user-static binfmt-support
+          mkdir -p /workspace/build/{pmbootstrap,apkcache}
+
+      - name: Clone pmaports
+        run: |
+          git clone --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmaports.git /workspace/build/pmaports
+
+      - name: Init pmbootstrap
+        run: |
+          pmbootstrap init \
+            --workdir=/workspace/build/pmbootstrap \
+            --apkcache=/workspace/build/apkcache \
+            --mirror=http://mirror.postmarketos.org \
+            --device=samsung-gtaxlwifi \
+            --vendor=samsung \
+            --kernel=linux-postmarketos-exynos7870 \
+            --no-fde
+
+      - name: Patch kernel APKBUILD
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          APKBUILD=$(find /workspace/build/pmaports -name APKBUILD -path "*linux-postmarketos-exynos7870*" | head -1)
+          COMMIT=$(git ls-remote https://github.com/alessandro-fontana/linux-exynos7870 "refs/heads/${KERNEL_BRANCH}" | cut -f1)
+          VERSION=$(echo ${KERNEL_BRANCH} | sed 's|gtaxlwifi/||').0
+
+          cat > "$APKBUILD" << EOF
+pkgname=linux-postmarketos-exynos7870
+pkgver=$VERSION
+pkgrel=0
+pkgdesc="Linux kernel for gtaxlwifi (custom: alessandro-fontana/linux-exynos7870#${KERNEL_BRANCH})"
+url="https://github.com/alessandro-fontana/linux-exynos7870"
+arch="aarch64"
+license="GPL-2.0-only"
+makedepends="linux-headers aarch64-linux-gnu-gcc dtc"
+options="!check !strip"
+source="git+https://github.com/alessandro-fontana/linux-exynos7870#branch=${KERNEL_BRANCH}"
+subpackages="\$pkgname-dev \$pkgname-doc"
+_commit="$COMMIT"
+_config="gtaxlwifi_defconfig"
+
+build() {
+  cd "\$srcdir/\$pkgname"
+  make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \$_config
+  make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j\$(nproc) Image.gz dtbs
+}
+
+package() {
+  cd "\$srcdir/\$pkgname"
+  install -Dm644 arch/arm64/boot/Image.gz "\$pkgdir/boot/Image.gz"
+  install -d "\$pkgdir/boot/dtbs"
+  find arch/arm64/boot/dts -name "*.dtb" -exec install -m644 {} "\$pkgdir/boot/dtbs/" \;
+  make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH="\$pkgdir" modules_install
+  rm -f "\$pkgdir/lib/modules/\$(make -s kernelrelease)/build"
+  rm -f "\$pkgdir/lib/modules/\$(make -s kernelrelease)/source"
+}
+EOF
+
+      - name: Build
+        run: |
+          pmbootstrap --workdir=/workspace/build/pmbootstrap --apkcache=/workspace/build/apkcache checksum linux-postmarketos-exynos7870
+          pmbootstrap --workdir=/workspace/build/pmbootstrap --apkcache=/workspace/build/apkcache build --force linux-postmarketos-exynos7870
+          pmbootstrap --workdir=/workspace/build/pmbootstrap --apkcache=/workspace/build/apkcache build --force device-samsung-gtaxlwifi
+          pmbootstrap --workdir=/workspace/build/pmbootstrap --apkcache=/workspace/build/apkcache install --android-recovery-zip --recovery-install-partition=system
+          pmbootstrap --workdir=/workspace/build/pmbootstrap --apkcache=/workspace/build/apkcache export
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmos-gtaxlwifi-${{ inputs.kernel_branch }}
+          path: /workspace/build/pmbootstrap/cache/export/
+          retention-days: 30
